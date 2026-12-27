@@ -6,6 +6,14 @@
 #define WR_PATH_MAX 256
 #define WR_FAKE_GUEST_PID 1
 
+#if defined(__aarch64__)
+#define WR_KSTAT_UID_OFFSET 24
+#define WR_KSTAT_GID_OFFSET 28
+#elif defined(__x86_64__)
+#define WR_KSTAT_UID_OFFSET 28
+#define WR_KSTAT_GID_OFFSET 32
+#endif
+
 enum wr_request_type {
     WR_REQ_GETPID = 1,
     WR_REQ_OPENAT = 2,
@@ -15,6 +23,8 @@ enum wr_request_type {
     WR_REQ_MKNODAT = 6,
     WR_REQ_BIND = 7,
     WR_REQ_CONNECT = 8,
+    WR_REQ_NEWFSTATAT = 9,
+    WR_REQ_FACCESSAT = 10,
 };
 
 enum wr_response_flags {
@@ -47,6 +57,9 @@ struct wr_response {
 struct wr_shared {
     uint32_t request_seq;
     uint32_t response_seq;
+    uint32_t lock;
+    int32_t lock_owner;
+    uint32_t lock_depth;
     struct wr_request req;
     struct wr_response resp;
 };

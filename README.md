@@ -27,9 +27,16 @@ The host prototype now covers the seccomp fast path and a guest ELF loader:
 - the property area is usable: `fstat` reports fake-root ownership, and
   AF_UNIX `bind`/`connect` paths are translated into the rootfs;
 - `unshare`/`setns` are accepted, so init's mount-namespace setup succeeds.
+- path-based `newfstatat`/`faccessat` are translated and report fake-root
+  ownership;
+- a cross-process futex lock serializes requests from threads and forked
+  children.
 
 With a local Android 16 rootfs, `/system/bin/init` now reaches its second
-stage, creates the property-service sockets, and starts parsing `init.rc`.
+stage, creates the property-service sockets, parses `init.rc`, runs the
+early-init actions, and starts services such as `ueventd` and
+`apexd-bootstrap`. The current Android 16 test stops when `apexd-bootstrap`
+exits with status 127 and init begins a shutdown.
 
 The prototype currently uses `memfd_create`, glibc, and `/proc/self/exe`. The
 Android/bionic port will need its own shared-memory and launch path.
@@ -104,10 +111,12 @@ Implemented:
 - bind table, absolute symlink resolution, `/proc/self/fd`/`exe` path tracking,
   guest PID 1, `mount`/`umount2`, `mkdirat`, `mknodat`, fake-root `fstat`, and
   AF_UNIX `bind`/`connect`.
+- `newfstatat`/`faccessat` path translation with fake-root ownership, and a
+  shared futex lock for concurrent threads/forks.
 
-Not yet implemented: path-based `stat`/`access`/`readlink` ownership
-translation, full `/proc`/`/sys` synthesis, owner table, capabilities/cgroup,
-binder, Android build.
+Not yet implemented: `symlink`/`unlink`/`rename` and other path-mutating
+syscalls, `/proc`/`/sys` synthesis, `/proc/sys` writes, process table,
+capabilities/cgroup, binder, Android build.
 
 ## Roadmap
 

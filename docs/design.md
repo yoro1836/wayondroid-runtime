@@ -170,8 +170,9 @@ possible to A/B the two runtimes from the same app build.
    dynamic PT_INTERP), `execve`, rootfs path translation, fake-root IDs.
    Bind table and absolute symlink resolution are in; stat ownership remains.
 3. **Init session (partly done, host)** — PID 1, basic mount/mkdir/mknod,
-   property area, AF_UNIX sockets, and mount-namespace setup are in. Process
-   table, subreaper, `/proc`/`/sys` synthesis, and `/run/user/1000` remain.
+   property area, AF_UNIX sockets, mount-namespace setup, path `stat`/`access`,
+   and concurrent request locking are in. Process table, subreaper,
+   `/proc`/`/sys` synthesis, and `/run/user/1000` remain.
 4. **Android boot** — capabilities, cgroup, SELinux-permissive, owners,
    abstract sockets; boot the Waydroid LineageOS 20 image to a shell.
 5. **Wayondroid integration** — replace tawcroot in the rootless engine behind

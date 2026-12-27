@@ -181,6 +181,88 @@ static inline void wr_wait_response(struct wr_shared *shm, uint32_t old_response
     }
 }
 
+static inline void wr_lock_acquire(struct wr_shared *shm) {
+    long tid = wr_syscall0(SYS_gettid);
+    if (__atomic_load_n(&shm->lock_owner, __ATOMIC_ACQUIRE) == (int32_t)tid) {
+        shm->lock_depth++;
+        return;
+    }
+    for (;;) {
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&shm->lock, &expected, 1, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&shm->lock_owner, (int32_t)tid, __ATOMIC_RELEASE);
+            shm->lock_depth = 1;
+            return;
+        }
+        for (int i = 0; i < 2000; ++i) {
+            wr_cpu_relax();
+            if (__atomic_load_n(&shm->lock, __ATOMIC_ACQUIRE) == 0) {
+                break;
+            }
+        }
+        if (__atomic_load_n(&shm->lock, __ATOMIC_ACQUIRE) != 0) {
+            long res = wr_futex_wait(&shm->lock, 1);
+            if (res != -EINTR && res != -EAGAIN) {
+                /* Unexpected futex failure: fall through and re-check. */
+            }
+        }
+    }
+}
+
+static inline void wr_lock_release(struct wr_shared *shm) {
+    if (shm->lock_depth > 1) {
+        shm->lock_depth--;
+        return;
+    }
+    shm->lock_depth = 0;
+    __atomic_store_n(&shm->lock_owner, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&shm->lock, 0, __ATOMIC_RELEASE);
+    wr_futex_wake(&shm->lock);
+}
+
+static inline struct wr_response wr_roundtrip_fd(struct wr_shared *shm,
+                                                  const struct wr_request *request,
+                                                  int sock, int *out_fd) {
+    wr_lock_acquire(shm);
+    uint32_t old_response = __atomic_load_n(&shm->response_seq, __ATOMIC_ACQUIRE);
+    shm->req = *request;
+    uint32_t next = __atomic_load_n(&shm->request_seq, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&shm->request_seq, next, __ATOMIC_RELEASE);
+    wr_futex_wake(&shm->request_seq);
+    wr_wait_response(shm, old_response);
+    struct wr_response response = shm->resp;
+    if (out_fd != NULL) {
+        *out_fd = -1;
+        if (response.flags & WR_RESP_HAS_FD) {
+            *out_fd = wr_recv_fd_raw(sock);
+        }
+    }
+    wr_lock_release(shm);
+    return response;
+}
+
+static inline struct wr_response wr_roundtrip_send_fd(
+    struct wr_shared *shm, const struct wr_request *request, int sock, int fd) {
+    wr_lock_acquire(shm);
+    if (wr_send_fd_raw(sock, fd) != 0) {
+        wr_lock_release(shm);
+        struct wr_response response;
+        __builtin_memset(&response, 0, sizeof(response));
+        response.ret = -EIO;
+        return response;
+    }
+    uint32_t old_response = __atomic_load_n(&shm->response_seq, __ATOMIC_ACQUIRE);
+    shm->req = *request;
+    uint32_t next = __atomic_load_n(&shm->request_seq, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&shm->request_seq, next, __ATOMIC_RELEASE);
+    wr_futex_wake(&shm->request_seq);
+    wr_wait_response(shm, old_response);
+    struct wr_response response = shm->resp;
+    wr_lock_release(shm);
+    return response;
+}
+
 static inline struct wr_response wr_roundtrip(struct wr_shared *shm,
                                               const struct wr_request *request) {
     uint32_t old_response = __atomic_load_n(&shm->response_seq, __ATOMIC_ACQUIRE);

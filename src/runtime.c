@@ -634,6 +634,43 @@ static struct wr_response handle_request(const struct wr_runtime *runtime, int s
         break;
     }
 
+    case WR_REQ_NEWFSTATAT: {
+        char host_path[PATH_MAX];
+        int res = translate_path(runtime, request->path, host_path,
+                                 sizeof(host_path));
+        if (res < 0) {
+            response.ret = res;
+            break;
+        }
+        struct stat st;
+        if (fstatat(AT_FDCWD, host_path, &st, (int)request->flags) != 0) {
+            response.ret = -errno;
+            break;
+        }
+        st.st_uid = 0;
+        st.st_gid = 0;
+        memcpy(response.data, &st, sizeof(st));
+        response.ret = 0;
+        break;
+    }
+
+    case WR_REQ_FACCESSAT: {
+        char host_path[PATH_MAX];
+        int res = translate_path(runtime, request->path, host_path,
+                                 sizeof(host_path));
+        if (res < 0) {
+            response.ret = res;
+            break;
+        }
+        if (faccessat(AT_FDCWD, host_path, (int)request->mode,
+                      (int)request->flags) != 0) {
+            response.ret = -errno;
+        } else {
+            response.ret = 0;
+        }
+        break;
+    }
+
     default:
         response.ret = -ENOSYS;
         break;

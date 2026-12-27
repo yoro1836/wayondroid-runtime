@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int main(int argc, char **argv, char **envp) {
@@ -43,6 +44,13 @@ int main(int argc, char **argv, char **envp) {
     }
     buf[count] = '\0';
     printf("guest_hello: read=%s\n", buf);
+
+    struct stat st;
+    int stat_result = stat("/hello.txt", &st);
+    printf("guest_hello: stat=%d uid=%d gid=%d\n", stat_result,
+           stat_result == 0 ? (int)st.st_uid : -1,
+           stat_result == 0 ? (int)st.st_gid : -1);
+    printf("guest_hello: access=%d\n", access("/hello.txt", R_OK));
 
     int proc_fd = open("/proc/cmdline", O_RDONLY);
     int proc_ok = 0;

@@ -9,6 +9,7 @@ GUEST := $(BUILD)/guest_hello
 GUEST_DYNAMIC := $(BUILD)/guest_dynamic
 SOURCES := src/main.c src/runtime.c src/stub.c src/loader.c
 OBJECTS := $(SOURCES:src/%.c=$(BUILD)/%.o)
+HEADERS := include/wr_shared.h src/raw_syscall.h src/runtime.h src/loader.h
 
 .PHONY: all test clean
 
@@ -16,6 +17,8 @@ all: $(TARGET) $(GUEST) $(GUEST_DYNAMIC)
 
 $(BUILD)/%.o: src/%.c | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(OBJECTS): $(HEADERS)
 
 $(TARGET): $(OBJECTS)
 	$(CC) $(LDFLAGS) -o $@ $(OBJECTS)

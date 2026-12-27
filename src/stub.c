@@ -16,6 +16,7 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -30,12 +31,8 @@
 
 #if defined(__aarch64__)
 #define WR_AUDIT_ARCH AUDIT_ARCH_AARCH64
-#define WR_KSTAT_UID_OFFSET 24
-#define WR_KSTAT_GID_OFFSET 28
 #elif defined(__x86_64__)
 #define WR_AUDIT_ARCH AUDIT_ARCH_X86_64
-#define WR_KSTAT_UID_OFFSET 28
-#define WR_KSTAT_GID_OFFSET 32
 #else
 #error "wayondroid-runtime needs an aarch64 or x86_64 host for this prototype"
 #endif
@@ -56,6 +53,8 @@ struct wr_kernel_sigaction {
 
 static struct wr_kernel_sigaction g_guest_sigsys_action;
 static int g_guest_sigsys_action_valid;
+
+static void wr_print_str(const char *str);
 
 #define WR_MAX_TRACKED_FDS 256
 static char g_fd_paths[WR_MAX_TRACKED_FDS][WR_PATH_MAX];
@@ -290,6 +289,35 @@ static void wr_sigsys_handler(int sig, siginfo_t *info, void *context) {
             wr_uc_set_ret(uc, -ENAMETOOLONG);
             return;
         }
+    } else if (nr == SYS_newfstatat) {
+        request.type = WR_REQ_NEWFSTATAT;
+        request.dirfd = (int32_t)wr_uc_arg(uc, 0);
+        request.flags = (uint32_t)wr_uc_arg(uc, 3);
+        if (wr_copy_request_path(
+                (const char *)(uintptr_t)wr_uc_arg(uc, 1), &request) < 0) {
+            wr_uc_set_ret(uc, -ENAMETOOLONG);
+            return;
+        }
+        struct wr_response response =
+            wr_roundtrip_fd(g_shm, &request, g_sock, NULL);
+        if (response.ret < 0) {
+            wr_uc_set_ret(uc, (long)response.ret);
+            return;
+        }
+        __builtin_memcpy((void *)(uintptr_t)wr_uc_arg(uc, 2), response.data,
+                         sizeof(struct stat));
+        wr_uc_set_ret(uc, 0);
+        return;
+    } else if (nr == SYS_faccessat) {
+        request.type = WR_REQ_FACCESSAT;
+        request.dirfd = (int32_t)wr_uc_arg(uc, 0);
+        request.mode = (uint32_t)wr_uc_arg(uc, 2);
+        request.flags = (uint32_t)wr_uc_arg(uc, 3);
+        if (wr_copy_request_path(
+                (const char *)(uintptr_t)wr_uc_arg(uc, 1), &request) < 0) {
+            wr_uc_set_ret(uc, -ENAMETOOLONG);
+            return;
+        }
     } else if (nr == SYS_setgroups) {
         wr_uc_set_ret(uc, 0);
         return;
@@ -305,10 +333,6 @@ static void wr_sigsys_handler(int sig, siginfo_t *info, void *context) {
         request.dirfd = sockfd;
         __builtin_memcpy(request.path, addr, addrlen);
         request.path_len = (uint32_t)addrlen;
-        if (wr_send_fd_raw(g_sock, sockfd) != 0) {
-            wr_uc_set_ret(uc, -EIO);
-            return;
-        }
     } else if (nr == SYS_execve) {
         const char *path = (const char *)(uintptr_t)wr_uc_arg(uc, 0);
         char *const *argv = (char *const *)(uintptr_t)wr_uc_arg(uc, 1);
@@ -327,6 +351,9 @@ static void wr_sigsys_handler(int sig, siginfo_t *info, void *context) {
         wr_set_guest_exe(path);
         wr_clear_fd_paths();
         if (wr_load_and_run(path, argc, (char **)argv, (char **)envp, &g_aux) != 0) {
+            wr_print_str("execve load failed: ");
+            wr_print_str(wr_loader_error);
+            wr_print_str("\n");
             wr_uc_set_ret(uc, -ENOEXEC);
         }
         return;
@@ -369,7 +396,7 @@ static void wr_sigsys_handler(int sig, siginfo_t *info, void *context) {
         __builtin_memcpy(request.path, path, path_len);
         request.path[path_len] = '\0';
         request.path_len = (uint32_t)path_len;
-        struct wr_response response = wr_roundtrip(g_shm, &request);
+        struct wr_response response = wr_roundtrip_fd(g_shm, &request, g_sock, NULL);
         if (response.ret < 0) {
             wr_uc_set_ret(uc, (long)response.ret);
             return;
@@ -411,10 +438,16 @@ static void wr_sigsys_handler(int sig, siginfo_t *info, void *context) {
         return;
     }
 
-    struct wr_response response = wr_roundtrip(g_shm, &request);
+    struct wr_response response;
+    int received_fd = -1;
+    if (request.type == WR_REQ_BIND || request.type == WR_REQ_CONNECT) {
+        response = wr_roundtrip_send_fd(g_shm, &request, g_sock, request.dirfd);
+    } else {
+        response = wr_roundtrip_fd(g_shm, &request, g_sock, &received_fd);
+    }
     long result;
-    if (response.flags & WR_RESP_HAS_FD) {
-        result = wr_recv_fd_raw(g_sock);
+    if (received_fd >= 0) {
+        result = received_fd;
     } else {
         result = (long)response.ret;
     }
@@ -564,6 +597,10 @@ static void wr_install_filter(void) {
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mkdirat, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mknodat, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_newfstatat, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_faccessat, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_setgroups, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
