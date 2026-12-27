@@ -130,6 +130,37 @@ static inline int wr_recv_fd_raw(int sock) {
     return fd;
 }
 
+static inline int wr_send_fd_raw(int sock, int fd) {
+    char byte = 'F';
+    struct iovec iov;
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } ctrl;
+    struct msghdr msg;
+
+    iov.iov_base = &byte;
+    iov.iov_len = 1;
+    __builtin_memset(&ctrl, 0, sizeof(ctrl));
+    __builtin_memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = sizeof(ctrl.buf);
+
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    __builtin_memcpy(CMSG_DATA(cmsg), &fd, sizeof(fd));
+
+    long res;
+    do {
+        res = wr_syscall3(SYS_sendmsg, sock, (long)&msg, 0);
+    } while (res == -EINTR);
+    return res == 1 ? 0 : -1;
+}
+
 static inline void wr_wait_response(struct wr_shared *shm, uint32_t old_response) {
     for (;;) {
         uint32_t current = __atomic_load_n(&shm->response_seq, __ATOMIC_ACQUIRE);

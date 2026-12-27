@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stddef.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -62,6 +64,42 @@ static int send_fd(int sock, int fd) {
         sent = sendmsg(sock, &msg, 0);
     } while (sent < 0 && errno == EINTR);
     return sent == 1 ? 0 : -1;
+}
+
+static int recv_fd(int sock) {
+    char byte = 0;
+    struct iovec iov;
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } ctrl;
+    struct msghdr msg;
+
+    memset(&ctrl, 0, sizeof(ctrl));
+    memset(&msg, 0, sizeof(msg));
+    iov.iov_base = &byte;
+    iov.iov_len = 1;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = sizeof(ctrl.buf);
+
+    ssize_t received;
+    do {
+        received = recvmsg(sock, &msg, 0);
+    } while (received < 0 && errno == EINTR);
+    if (received <= 0) {
+        return -1;
+    }
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (cmsg == NULL || cmsg->cmsg_level != SOL_SOCKET ||
+        cmsg->cmsg_type != SCM_RIGHTS ||
+        cmsg->cmsg_len < CMSG_LEN(sizeof(int))) {
+        return -1;
+    }
+    int fd = -1;
+    memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
+    return fd;
 }
 
 static int normalize_guest_path(const char *input, char *output, size_t output_size) {
@@ -520,6 +558,79 @@ static struct wr_response handle_request(const struct wr_runtime *runtime, int s
         } else {
             response.ret = 0;
         }
+        break;
+    }
+
+    case WR_REQ_BIND:
+    case WR_REQ_CONNECT: {
+        int fd = recv_fd(sock);
+        if (fd < 0) {
+            response.ret = -EIO;
+            break;
+        }
+        if (request->path_len < sizeof(sa_family_t)) {
+            close(fd);
+            response.ret = -EINVAL;
+            break;
+        }
+        sa_family_t family;
+        memcpy(&family, request->path, sizeof(family));
+        int result;
+        if (family == AF_UNIX) {
+            const char *path = request->path + sizeof(sa_family_t);
+            size_t path_len = request->path_len - sizeof(sa_family_t);
+            if (path_len > 0 && path[0] != '\0') {
+                while (path_len > 0 && path[path_len - 1] == '\0') {
+                    --path_len;
+                }
+                if (path_len >= PATH_MAX) {
+                    close(fd);
+                    response.ret = -ENAMETOOLONG;
+                    break;
+                }
+                char guest_path[PATH_MAX];
+                memcpy(guest_path, path, path_len);
+                guest_path[path_len] = '\0';
+                char host_path[PATH_MAX];
+                int res = translate_path(runtime, guest_path, host_path,
+                                         sizeof(host_path));
+                if (res < 0) {
+                    close(fd);
+                    response.ret = res;
+                    break;
+                }
+                struct sockaddr_un addr;
+                memset(&addr, 0, sizeof(addr));
+                addr.sun_family = AF_UNIX;
+                if (strlen(host_path) >= sizeof(addr.sun_path)) {
+                    close(fd);
+                    response.ret = -ENAMETOOLONG;
+                    break;
+                }
+                strcpy(addr.sun_path, host_path);
+                socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
+                                            strlen(host_path) + 1);
+                if (request->type == WR_REQ_BIND) {
+                    result = bind(fd, (struct sockaddr *)&addr, len);
+                } else {
+                    result = connect(fd, (struct sockaddr *)&addr, len);
+                }
+            } else if (request->type == WR_REQ_BIND) {
+                result = bind(fd, (struct sockaddr *)request->path,
+                              (socklen_t)request->path_len);
+            } else {
+                result = connect(fd, (struct sockaddr *)request->path,
+                                 (socklen_t)request->path_len);
+            }
+        } else if (request->type == WR_REQ_BIND) {
+            result = bind(fd, (struct sockaddr *)request->path,
+                          (socklen_t)request->path_len);
+        } else {
+            result = connect(fd, (struct sockaddr *)request->path,
+                             (socklen_t)request->path_len);
+        }
+        response.ret = result == 0 ? 0 : -errno;
+        close(fd);
         break;
     }
 

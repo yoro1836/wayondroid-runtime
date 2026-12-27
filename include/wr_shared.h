@@ -13,6 +13,8 @@ enum wr_request_type {
     WR_REQ_READLINKAT = 4,
     WR_REQ_MKDIRAT = 5,
     WR_REQ_MKNODAT = 6,
+    WR_REQ_BIND = 7,
+    WR_REQ_CONNECT = 8,
 };
 
 enum wr_response_flags {

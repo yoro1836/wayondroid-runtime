@@ -30,8 +30,12 @@
 
 #if defined(__aarch64__)
 #define WR_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#define WR_KSTAT_UID_OFFSET 24
+#define WR_KSTAT_GID_OFFSET 28
 #elif defined(__x86_64__)
 #define WR_AUDIT_ARCH AUDIT_ARCH_X86_64
+#define WR_KSTAT_UID_OFFSET 28
+#define WR_KSTAT_GID_OFFSET 32
 #else
 #error "wayondroid-runtime needs an aarch64 or x86_64 host for this prototype"
 #endif
@@ -236,9 +240,26 @@ static void wr_sigsys_handler(int sig, siginfo_t *info, void *context) {
     } else if (nr == SYS_mount || nr == SYS_umount2) {
         wr_uc_set_ret(uc, 0);
         return;
+    } else if (nr == SYS_unshare || nr == SYS_setns) {
+        wr_uc_set_ret(uc, 0);
+        return;
     } else if (nr == SYS_getuid || nr == SYS_geteuid ||
                nr == SYS_getgid || nr == SYS_getegid) {
         wr_uc_set_ret(uc, 0);
+        return;
+    } else if (nr == SYS_fchown || nr == SYS_fchownat) {
+        wr_uc_set_ret(uc, 0);
+        return;
+    } else if (nr == SYS_fstat) {
+        int fd = (int)wr_uc_arg(uc, 0);
+        void *buf = (void *)(uintptr_t)wr_uc_arg(uc, 1);
+        long result = wr_syscall4(SYS_newfstatat, fd, (long)"", (long)buf,
+                                  AT_EMPTY_PATH);
+        if (result == 0) {
+            *(unsigned int *)((char *)buf + WR_KSTAT_UID_OFFSET) = 0;
+            *(unsigned int *)((char *)buf + WR_KSTAT_GID_OFFSET) = 0;
+        }
+        wr_uc_set_ret(uc, result);
         return;
     } else if (nr == SYS_openat) {
         request.type = WR_REQ_OPENAT;
@@ -272,6 +293,22 @@ static void wr_sigsys_handler(int sig, siginfo_t *info, void *context) {
     } else if (nr == SYS_setgroups) {
         wr_uc_set_ret(uc, 0);
         return;
+    } else if (nr == SYS_bind || nr == SYS_connect) {
+        request.type = (nr == SYS_bind) ? WR_REQ_BIND : WR_REQ_CONNECT;
+        int sockfd = (int)wr_uc_arg(uc, 0);
+        const void *addr = (const void *)(uintptr_t)wr_uc_arg(uc, 1);
+        size_t addrlen = (size_t)wr_uc_arg(uc, 2);
+        if (addr == NULL || addrlen == 0 || addrlen > WR_PATH_MAX) {
+            wr_uc_set_ret(uc, -EINVAL);
+            return;
+        }
+        request.dirfd = sockfd;
+        __builtin_memcpy(request.path, addr, addrlen);
+        request.path_len = (uint32_t)addrlen;
+        if (wr_send_fd_raw(g_sock, sockfd) != 0) {
+            wr_uc_set_ret(uc, -EIO);
+            return;
+        }
     } else if (nr == SYS_execve) {
         const char *path = (const char *)(uintptr_t)wr_uc_arg(uc, 0);
         char *const *argv = (char *const *)(uintptr_t)wr_uc_arg(uc, 1);
@@ -510,6 +547,10 @@ static void wr_install_filter(void) {
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_umount2, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_unshare, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_setns, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getuid, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_geteuid, 0, 1),
@@ -525,6 +566,16 @@ static void wr_install_filter(void) {
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mknodat, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_setgroups, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fchown, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fchownat, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fstat, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_bind, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_connect, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execve, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),

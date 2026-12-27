@@ -24,10 +24,12 @@ The host prototype now covers the seccomp fast path and a guest ELF loader:
   tracks `/proc/self/fd` and `/proc/self/exe` for `readlinkat`;
 - guest PID 1, `getppid` 0, `mount`/`umount2`, `mkdirat`, and `mknodat` are
   handled by the supervisor.
+- the property area is usable: `fstat` reports fake-root ownership, and
+  AF_UNIX `bind`/`connect` paths are translated into the rootfs;
+- `unshare`/`setns` are accepted, so init's mount-namespace setup succeeds.
 
 With a local Android 16 rootfs, `/system/bin/init` now reaches its second
-stage; it stops at the property area because `/plat_property_contexts` is not
-provided yet.
+stage, creates the property-service sockets, and starts parsing `init.rc`.
 
 The prototype currently uses `memfd_create`, glibc, and `/proc/self/exe`. The
 Android/bionic port will need its own shared-memory and launch path.
@@ -100,10 +102,12 @@ Implemented:
 - `SIGSYS` handler shadowing (`rt_sigaction` for `SIGSYS`), so guest libc can
   install its own crash handler without replacing the runtime handler;
 - bind table, absolute symlink resolution, `/proc/self/fd`/`exe` path tracking,
-  guest PID 1, `mount`/`umount2`, `mkdirat`, and `mknodat`.
+  guest PID 1, `mount`/`umount2`, `mkdirat`, `mknodat`, fake-root `fstat`, and
+  AF_UNIX `bind`/`connect`.
 
-Not yet implemented: stat ownership translation, full `/proc`/`/sys` synthesis,
-property area, owner table, capabilities/cgroup, binder, Android build.
+Not yet implemented: path-based `stat`/`access`/`readlink` ownership
+translation, full `/proc`/`/sys` synthesis, owner table, capabilities/cgroup,
+binder, Android build.
 
 ## Roadmap
 
