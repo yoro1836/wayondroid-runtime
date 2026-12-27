@@ -5,12 +5,14 @@ LDFLAGS ?=
 
 BUILD := build
 TARGET := $(BUILD)/wayondroid-runtime
-SOURCES := src/main.c src/runtime.c src/stub.c
+GUEST := $(BUILD)/guest_hello
+GUEST_DYNAMIC := $(BUILD)/guest_dynamic
+SOURCES := src/main.c src/runtime.c src/stub.c src/loader.c
 OBJECTS := $(SOURCES:src/%.c=$(BUILD)/%.o)
 
 .PHONY: all test clean
 
-all: $(TARGET)
+all: $(TARGET) $(GUEST) $(GUEST_DYNAMIC)
 
 $(BUILD)/%.o: src/%.c | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
@@ -18,11 +20,18 @@ $(BUILD)/%.o: src/%.c | $(BUILD)
 $(TARGET): $(OBJECTS)
 	$(CC) $(LDFLAGS) -o $@ $(OBJECTS)
 
+$(GUEST): tests/guest_hello.c | $(BUILD)
+	$(CC) $(CFLAGS) -static-pie -o $@ $<
+
+$(GUEST_DYNAMIC): tests/guest_hello.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $<
+
 $(BUILD):
 	mkdir -p $(BUILD)
 
-test: $(TARGET)
+test: $(TARGET) $(GUEST) $(GUEST_DYNAMIC)
 	sh tests/fastpath_test.sh
+	sh tests/loader_test.sh
 
 clean:
 	rm -rf $(BUILD)

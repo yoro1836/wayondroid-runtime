@@ -150,8 +150,20 @@ int wr_runtime_main(int argc, char **argv) {
         char sock_arg[32];
         snprintf(shm_arg, sizeof(shm_arg), "%d", shm_fd);
         snprintf(sock_arg, sizeof(sock_arg), "%d", sockets[1]);
-        execl("/proc/self/exe", "wayondroid-stub", "--stub", shm_arg, sock_arg,
-              (char *)NULL);
+        int guest_argc = argc > 2 ? argc - 2 : 0;
+        char **stub_argv =
+            calloc((size_t)(4 + guest_argc + 1), sizeof(*stub_argv));
+        if (stub_argv == NULL) {
+            _exit(127);
+        }
+        stub_argv[0] = "wayondroid-stub";
+        stub_argv[1] = "--stub";
+        stub_argv[2] = shm_arg;
+        stub_argv[3] = sock_arg;
+        for (int i = 0; i < guest_argc; ++i) {
+            stub_argv[4 + i] = argv[2 + i];
+        }
+        execv("/proc/self/exe", stub_argv);
         _exit(127);
     }
 
@@ -159,8 +171,21 @@ int wr_runtime_main(int argc, char **argv) {
     close(shm_fd);
 
     uint32_t seen = 0;
+    int status = 0;
+    int child_done = 0;
     for (;;) {
-        wr_wait_request(shm, &seen);
+        if (!wr_wait_request_timeout(shm, &seen, 100 * 1000 * 1000L)) {
+            pid_t waited = waitpid(child, &status, WNOHANG);
+            if (waited == child) {
+                child_done = 1;
+                break;
+            }
+            if (waited < 0) {
+                perror("waitpid");
+                return 1;
+            }
+            continue;
+        }
         struct wr_request request = shm->req;
         struct wr_response response = handle_request(rootfs, sockets[0], &request);
         wr_publish_response(shm, seen, &response);
@@ -169,10 +194,11 @@ int wr_runtime_main(int argc, char **argv) {
         }
     }
 
-    int status = 0;
-    if (waitpid(child, &status, 0) < 0) {
-        perror("waitpid");
-        return 1;
+    if (!child_done) {
+        if (waitpid(child, &status, 0) < 0) {
+            perror("waitpid");
+            return 1;
+        }
     }
     if (!WIFEXITED(status)) {
         return 1;

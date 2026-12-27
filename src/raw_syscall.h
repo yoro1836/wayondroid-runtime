@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <linux/futex.h>
 
 #include "wr_shared.h"
@@ -78,6 +79,12 @@ static inline void wr_spin(unsigned count) {
 
 static inline long wr_futex_wait(uint32_t *addr, uint32_t expected) {
     return wr_syscall6(SYS_futex, (long)addr, FUTEX_WAIT, (long)expected, 0, 0, 0);
+}
+
+static inline long wr_futex_wait_timeout(uint32_t *addr, uint32_t expected,
+                                         const struct timespec *timeout) {
+    return wr_syscall6(SYS_futex, (long)addr, FUTEX_WAIT, (long)expected,
+                       (long)timeout, 0, 0);
 }
 
 static inline long wr_futex_wake(uint32_t *addr) {
@@ -170,6 +177,46 @@ static inline void wr_wait_request(struct wr_shared *shm, uint32_t *seen) {
             }
         }
         long res = wr_futex_wait(&shm->request_seq, *seen);
+        if (res != -EINTR && res != -EAGAIN) {
+            /* Unexpected futex failure: fall through and re-check. */
+        }
+    }
+}
+
+/*
+ * Wait for a request, but return 0 after timeout_ns if none arrives.  The
+ * supervisor uses this so it can notice a guest process that exited without
+ * sending a shutdown request.
+ */
+static inline int wr_wait_request_timeout(struct wr_shared *shm, uint32_t *seen,
+                                          long timeout_ns) {
+    struct timespec timeout = {
+        .tv_sec = timeout_ns / 1000000000L,
+        .tv_nsec = timeout_ns % 1000000000L,
+    };
+    for (;;) {
+        uint32_t current = __atomic_load_n(&shm->request_seq, __ATOMIC_ACQUIRE);
+        if (current != *seen) {
+            *seen = current;
+            return 1;
+        }
+        for (int i = 0; i < 2000; ++i) {
+            wr_cpu_relax();
+            current = __atomic_load_n(&shm->request_seq, __ATOMIC_ACQUIRE);
+            if (current != *seen) {
+                *seen = current;
+                return 1;
+            }
+        }
+        long res = wr_futex_wait_timeout(&shm->request_seq, *seen, &timeout);
+        if (res == -ETIMEDOUT) {
+            current = __atomic_load_n(&shm->request_seq, __ATOMIC_ACQUIRE);
+            if (current != *seen) {
+                *seen = current;
+                return 1;
+            }
+            return 0;
+        }
         if (res != -EINTR && res != -EAGAIN) {
             /* Unexpected futex failure: fall through and re-check. */
         }

@@ -1,8 +1,10 @@
 #include "runtime.h"
 
 #include <errno.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <linux/audit.h>
+#include <linux/auxvec.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <signal.h>
@@ -11,12 +13,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
 
+#include "loader.h"
 #include "raw_syscall.h"
 #include "wr_shared.h"
 
@@ -36,6 +40,48 @@
 
 static struct wr_shared *g_shm;
 static int g_sock;
+static struct wr_aux_info g_aux;
+static char **g_envp;
+
+extern char **environ;
+
+static void wr_capture_aux(void) {
+    memset(&g_aux, 0, sizeof(g_aux));
+    g_aux.hwcap = getauxval(AT_HWCAP);
+    g_aux.hwcap2 = getauxval(AT_HWCAP2);
+    g_aux.pagesz = getauxval(AT_PAGESZ);
+    if (g_aux.pagesz == 0) {
+        g_aux.pagesz = (unsigned long)sysconf(_SC_PAGESIZE);
+    }
+    g_aux.clktck = getauxval(AT_CLKTCK);
+    g_aux.sysinfo_ehdr = getauxval(AT_SYSINFO_EHDR);
+
+    const unsigned char *random_bytes =
+        (const unsigned char *)(uintptr_t)getauxval(AT_RANDOM);
+    if (random_bytes != NULL) {
+        memcpy(g_aux.random, random_bytes, sizeof(g_aux.random));
+    } else {
+        for (size_t i = 0; i < sizeof(g_aux.random); ++i) {
+            g_aux.random[i] = (unsigned char)(0x9e + i * 7);
+        }
+    }
+
+    const char *platform = (const char *)(uintptr_t)getauxval(AT_PLATFORM);
+#if defined(__aarch64__)
+    const char *default_platform = "aarch64";
+#else
+    const char *default_platform = "x86_64";
+#endif
+    if (platform == NULL) {
+        platform = default_platform;
+    }
+    size_t platform_len = strlen(platform);
+    if (platform_len >= sizeof(g_aux.platform)) {
+        platform_len = sizeof(g_aux.platform) - 1;
+    }
+    memcpy(g_aux.platform, platform, platform_len);
+    g_aux.platform[platform_len] = '\0';
+}
 
 static inline long wr_uc_nr(const ucontext_t *uc) {
 #if defined(__aarch64__)
@@ -73,6 +119,10 @@ static void wr_sigsys_handler(int sig, siginfo_t *info, void *context) {
 
     if (nr == SYS_getpid) {
         request.type = WR_REQ_GETPID;
+    } else if (nr == SYS_getuid || nr == SYS_geteuid ||
+               nr == SYS_getgid || nr == SYS_getegid) {
+        wr_uc_set_ret(uc, 0);
+        return;
     } else if (nr == SYS_openat) {
         request.type = WR_REQ_OPENAT;
         request.dirfd = (int32_t)wr_uc_arg(uc, 0);
@@ -93,6 +143,24 @@ static void wr_sigsys_handler(int sig, siginfo_t *info, void *context) {
             }
         }
         request.path_len = len;
+    } else if (nr == SYS_execve) {
+        const char *path = (const char *)(uintptr_t)wr_uc_arg(uc, 0);
+        char *const *argv = (char *const *)(uintptr_t)wr_uc_arg(uc, 1);
+        char *const *envp = (char *const *)(uintptr_t)wr_uc_arg(uc, 2);
+        if (path == NULL) {
+            wr_uc_set_ret(uc, -EFAULT);
+            return;
+        }
+        int argc = 0;
+        if (argv != NULL) {
+            while (argc < 63 && argv[argc] != NULL) {
+                ++argc;
+            }
+        }
+        if (wr_load_and_run(path, argc, (char **)argv, (char **)envp, &g_aux) != 0) {
+            wr_uc_set_ret(uc, -ENOEXEC);
+        }
+        return;
     } else {
         wr_uc_set_ret(uc, -ENOSYS);
         return;
@@ -209,7 +277,7 @@ static void wr_install_sigsys_handler(void) {
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     action.sa_sigaction = wr_sigsys_handler;
-    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGSYS, &action, NULL) != 0) {
         perror("sigaction");
@@ -225,7 +293,17 @@ static void wr_install_filter(void) {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpid, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getuid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_geteuid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getgid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getegid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execve, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
@@ -260,9 +338,20 @@ int wr_stub_main(int argc, char **argv) {
     }
     g_shm = shm;
     g_sock = sock_fd;
+    g_envp = environ;
+    wr_capture_aux();
 
     wr_install_sigsys_handler();
     wr_install_filter();
+
+    if (argc >= 5) {
+        if (wr_load_and_run(argv[4], argc - 4, argv + 4, g_envp, &g_aux) != 0) {
+            wr_print_str("guest load failed: ");
+            wr_print_str(wr_loader_error);
+            wr_print_str("\n");
+            wr_syscall1(SYS_exit_group, 1);
+        }
+    }
 
     int result = wr_guest_main();
 

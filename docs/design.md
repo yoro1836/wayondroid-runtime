@@ -164,10 +164,11 @@ possible to A/B the two runtimes from the same app build.
 
 ## Milestones
 
-1. **Fast-path prototype** — stub + supervisor handoff for `getpid` and
-   `openat`; host test; no Android dependencies.
-2. **Exec and rootfs** — ELF loader, `execve`, rootfs path translation, fake
-   root/stat. Boot a simple guest binary from a directory rootfs.
+1. **Fast-path prototype (done, host)** — stub + supervisor handoff for
+   `getpid` and `openat`; host test; no Android dependencies.
+2. **Exec and rootfs (partly done, host)** — ELF loader (ET_EXEC, static PIE,
+   dynamic PT_INTERP), `execve`, rootfs path translation, fake-root IDs.
+   Stat ownership translation remains.
 3. **Init session** — PID 1 emulation, process table, subreaper, mounts,
    `/proc`, `/sys`, `/dev`, `/run/user/1000`.
 4. **Android boot** — capabilities, cgroup, SELinux-permissive, owners,

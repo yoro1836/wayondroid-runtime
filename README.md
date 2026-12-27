@@ -10,9 +10,15 @@ handoff — and applies it to a runtime built for Waydroid's LineageOS 20 guest.
 
 ## Status
 
-Milestone 1 is working on the host: a supervisor and a seccomp/SIGSYS stub
-exchange `getpid` and `openat` requests through a shared page and a futex
-handoff, and the supervisor passes an opened file descriptor back to the stub.
+The host prototype now covers the seccomp fast path and a guest ELF loader:
+
+- `getpid`, `openat`, and `execve` are trapped and handled through the
+  supervisor/stub handoff;
+- static PIE, static ET_EXEC, and dynamically linked ELF guests load from the
+  rootfs, including a `PT_INTERP` interpreter from the rootfs;
+- `execve` reloads a new guest image in the same stub process;
+- the loader builds the guest stack, `argv`, `envp`, and auxv.
+- `getuid`/`geteuid`/`getgid`/`getegid` report fake root (0).
 
 The prototype currently uses `memfd_create`, glibc, and `/proc/self/exe`. The
 Android/bionic port will need its own shared-memory and launch path.
@@ -65,27 +71,31 @@ make
 make test
 ```
 
-The test creates a tiny rootfs, runs the supervisor, and checks that the stub
-sees guest PID 4242 and reads a file through the supervisor's `openat`/FD
-passing path.
+The tests create a tiny rootfs, run the supervisor, and check that the stub
+sees guest PID 4242, reads a file through the supervisor's `openat`/FD passing
+path, and can run static and dynamic guest binaries and `execve` between them.
 
-Implemented in the prototype:
+Implemented:
 
-- `SECCOMP_RET_TRAP` filter for `getpid` and `openat`;
+- `SECCOMP_RET_TRAP` filter for `getpid`, `openat`, and `execve`;
 - in-stub `SIGSYS` handler with saved register access;
 - shared-memory request/response page;
 - futex wait/wake handoff with a bounded spin;
 - supervisor-side guest path translation and `SCM_RIGHTS` FD passing.
+- ELF loader for ET_EXEC, static PIE, and dynamic ELF with `PT_INTERP`;
+- guest stack, `argv`, `envp`, and auxv construction;
+- in-process `execve` reload with the same seccomp filter and stub state.
+- fake-root ID syscalls (`getuid`, `geteuid`, `getgid`, `getegid`).
 
-Not yet implemented: guest binary loading, PID 1 emulation, mount/proc/sys,
-owner table, capabilities/cgroup, binder, Android build.
+Not yet implemented: stat ownership translation, PID 1 emulation,
+mount/proc/sys, owner table, capabilities/cgroup, binder, Android build.
 
 ## Roadmap
 
 1. **Fast-path prototype (host, done)**: stub + supervisor handoff for a few
    syscalls; host test.
-2. **Guest process lifecycle**: ELF loader, `execve`, rootfs path translation,
-   fake root.
+2. **Guest process lifecycle (loader/execve done)**: ELF loader, `execve`,
+   rootfs path translation, fake-root IDs; stat ownership remains.
 3. **Filesystem semantics**: bind/mount table, `/proc`, `/sys`, ownership,
    readback and stat translation.
 4. **Android specifics**: capabilities, cgroup, SELinux-permissive emulation,
