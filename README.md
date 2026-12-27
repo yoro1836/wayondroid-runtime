@@ -10,8 +10,12 @@ handoff — and applies it to a runtime built for Waydroid's LineageOS 20 guest.
 
 ## Status
 
-Bootstrap. This repository currently holds the design and fast-path notes.
-The first implementation milestone is a host-testable stub/supervisor prototype.
+Milestone 1 is working on the host: a supervisor and a seccomp/SIGSYS stub
+exchange `getpid` and `openat` requests through a shared page and a futex
+handoff, and the supervisor passes an opened file descriptor back to the stub.
+
+The prototype currently uses `memfd_create`, glibc, and `/proc/self/exe`. The
+Android/bionic port will need its own shared-memory and launch path.
 
 ## Goals
 
@@ -54,10 +58,32 @@ Wayondroid app
 See [docs/design.md](docs/design.md) for the proposed design and
 [docs/fastpath.md](docs/fastpath.md) for what is borrowed from the UML port.
 
+## Prototype
+
+```sh
+make
+make test
+```
+
+The test creates a tiny rootfs, runs the supervisor, and checks that the stub
+sees guest PID 4242 and reads a file through the supervisor's `openat`/FD
+passing path.
+
+Implemented in the prototype:
+
+- `SECCOMP_RET_TRAP` filter for `getpid` and `openat`;
+- in-stub `SIGSYS` handler with saved register access;
+- shared-memory request/response page;
+- futex wait/wake handoff with a bounded spin;
+- supervisor-side guest path translation and `SCM_RIGHTS` FD passing.
+
+Not yet implemented: guest binary loading, PID 1 emulation, mount/proc/sys,
+owner table, capabilities/cgroup, binder, Android build.
+
 ## Roadmap
 
-1. **Fast-path prototype**: stub + supervisor handoff for a few syscalls;
-   host tests.
+1. **Fast-path prototype (host, done)**: stub + supervisor handoff for a few
+   syscalls; host test.
 2. **Guest process lifecycle**: ELF loader, `execve`, rootfs path translation,
    fake root.
 3. **Filesystem semantics**: bind/mount table, `/proc`, `/sys`, ownership,

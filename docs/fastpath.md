@@ -90,6 +90,12 @@ The first milestone should measure these before committing to one. The likely
 shape is (1) for path-bearing syscalls and (2) or (3) only where the supervisor
 must inspect or synthesize data.
 
+The current host prototype takes the third route for `openat`: the stub copies
+the guest path into the shared page, the supervisor opens the translated host
+path, and the descriptor is returned over a Unix socket with `SCM_RIGHTS`. It
+is deliberately simple; the next step is to measure it against the
+translate-in-stub alternative.
+
 ## What "fast" means here
 
 The UML measurements are for a full guest kernel: the seccomp path removes
