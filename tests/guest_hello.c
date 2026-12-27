@@ -1,6 +1,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mount.h>
 #include <unistd.h>
 
 int main(int argc, char **argv, char **envp) {
@@ -14,8 +15,11 @@ int main(int argc, char **argv, char **envp) {
     }
 
     printf("guest_hello: pid=%d\n", (int)getpid());
+    printf("guest_hello: ppid=%d\n", (int)getppid());
     printf("guest_hello: uid=%d euid=%d gid=%d egid=%d\n", (int)getuid(),
            (int)geteuid(), (int)getgid(), (int)getegid());
+    printf("guest_hello: mount=%d\n",
+           mount("proc", "/proc", "proc", 0, NULL));
     printf("guest_hello: argc=%d argv0=%s\n", argc,
            argc > 0 ? argv[0] : "(none)");
     if (argc > 1) {
@@ -39,5 +43,30 @@ int main(int argc, char **argv, char **envp) {
     }
     buf[count] = '\0';
     printf("guest_hello: read=%s\n", buf);
+
+    int proc_fd = open("/proc/cmdline", O_RDONLY);
+    int proc_ok = 0;
+    if (proc_fd >= 0) {
+        char proc_buf[8];
+        ssize_t proc_count = read(proc_fd, proc_buf, sizeof(proc_buf));
+        close(proc_fd);
+        proc_ok = proc_count > 0;
+    }
+    printf("guest_hello: proc=%d\n", proc_ok);
+
+    int link_fd = open("/link_to_hello", O_RDONLY);
+    if (link_fd < 0) {
+        printf("guest_hello: symlink=open_failed\n");
+        return 1;
+    }
+    char link_buf[128];
+    ssize_t link_count = read(link_fd, link_buf, sizeof(link_buf) - 1);
+    close(link_fd);
+    if (link_count < 0) {
+        printf("guest_hello: symlink=read_failed\n");
+        return 1;
+    }
+    link_buf[link_count] = '\0';
+    printf("guest_hello: symlink=%s\n", link_buf);
     return 0;
 }

@@ -36,14 +36,125 @@
 #error "wayondroid-runtime needs an aarch64 or x86_64 host for this prototype"
 #endif
 
-#define WR_FAKE_GUEST_PID 4242
-
 static struct wr_shared *g_shm;
 static int g_sock;
 static struct wr_aux_info g_aux;
 static char **g_envp;
 
 extern char **environ;
+
+struct wr_kernel_sigaction {
+    unsigned long handler;
+    unsigned long flags;
+    unsigned long restorer;
+    unsigned long mask;
+};
+
+static struct wr_kernel_sigaction g_guest_sigsys_action;
+static int g_guest_sigsys_action_valid;
+
+#define WR_MAX_TRACKED_FDS 256
+static char g_fd_paths[WR_MAX_TRACKED_FDS][WR_PATH_MAX];
+static unsigned char g_fd_path_valid[WR_MAX_TRACKED_FDS];
+static char g_guest_exe[WR_PATH_MAX];
+
+static size_t wr_strlen_bounded(const char *str, size_t max_len) {
+    size_t len = 0;
+    while (len < max_len && str[len] != '\0') {
+        ++len;
+    }
+    return len;
+}
+
+static int wr_strcmp(const char *a, const char *b) {
+    while (*a != '\0' && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+static int wr_strncmp(const char *a, const char *b, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if (a[i] != b[i]) {
+            return (unsigned char)a[i] - (unsigned char)b[i];
+        }
+        if (a[i] == '\0') {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static void wr_set_guest_exe(const char *path) {
+    if (path == NULL) {
+        g_guest_exe[0] = '\0';
+        return;
+    }
+    size_t len = wr_strlen_bounded(path, sizeof(g_guest_exe) - 1);
+    __builtin_memcpy(g_guest_exe, path, len);
+    g_guest_exe[len] = '\0';
+}
+
+static void wr_clear_fd_paths(void) {
+    __builtin_memset(g_fd_path_valid, 0, sizeof(g_fd_path_valid));
+}
+
+static void wr_track_fd(int fd, const char *path) {
+    if (fd < 0 || fd >= WR_MAX_TRACKED_FDS) {
+        return;
+    }
+    size_t len = wr_strlen_bounded(path, WR_PATH_MAX - 1);
+    __builtin_memcpy(g_fd_paths[fd], path, len);
+    g_fd_paths[fd][len] = '\0';
+    g_fd_path_valid[fd] = 1;
+}
+
+static int wr_parse_proc_fd(const char *path, int *fd_out) {
+    const char *cursor;
+    if (wr_strncmp(path, "/proc/self/fd/", 14) == 0) {
+        cursor = path + 14;
+    } else if (wr_strncmp(path, "/proc/1/fd/", 11) == 0) {
+        cursor = path + 11;
+    } else {
+        return 0;
+    }
+    if (*cursor == '\0') {
+        return 0;
+    }
+    int fd = 0;
+    while (*cursor != '\0') {
+        if (*cursor < '0' || *cursor > '9') {
+            return 0;
+        }
+        fd = fd * 10 + (*cursor - '0');
+        if (fd > 100000) {
+            return 0;
+        }
+        ++cursor;
+    }
+    *fd_out = fd;
+    return 1;
+}
+
+static int wr_copy_request_path(const char *path, struct wr_request *request) {
+    if (path == NULL) {
+        request->path[0] = '\0';
+        request->path_len = 0;
+        return 0;
+    }
+    uint32_t len = 0;
+    while (len + 1 < WR_PATH_MAX && path[len] != '\0') {
+        request->path[len] = path[len];
+        ++len;
+    }
+    request->path[len] = '\0';
+    request->path_len = len;
+    if (len + 1 >= WR_PATH_MAX && path[len] != '\0') {
+        return -ENAMETOOLONG;
+    }
+    return 0;
+}
 
 static void wr_capture_aux(void) {
     memset(&g_aux, 0, sizeof(g_aux));
@@ -119,6 +230,12 @@ static void wr_sigsys_handler(int sig, siginfo_t *info, void *context) {
 
     if (nr == SYS_getpid) {
         request.type = WR_REQ_GETPID;
+    } else if (nr == SYS_getppid) {
+        wr_uc_set_ret(uc, 0);
+        return;
+    } else if (nr == SYS_mount || nr == SYS_umount2) {
+        wr_uc_set_ret(uc, 0);
+        return;
     } else if (nr == SYS_getuid || nr == SYS_geteuid ||
                nr == SYS_getgid || nr == SYS_getegid) {
         wr_uc_set_ret(uc, 0);
@@ -128,21 +245,33 @@ static void wr_sigsys_handler(int sig, siginfo_t *info, void *context) {
         request.dirfd = (int32_t)wr_uc_arg(uc, 0);
         request.flags = (uint32_t)wr_uc_arg(uc, 2);
         request.mode = (uint32_t)wr_uc_arg(uc, 3);
-
-        const char *path = (const char *)(uintptr_t)wr_uc_arg(uc, 1);
-        uint32_t len = 0;
-        if (path != NULL) {
-            while (len + 1 < WR_PATH_MAX && path[len] != '\0') {
-                request.path[len] = path[len];
-                ++len;
-            }
-            request.path[len] = '\0';
-            if (len + 1 >= WR_PATH_MAX && path[len] != '\0') {
-                wr_uc_set_ret(uc, -ENAMETOOLONG);
-                return;
-            }
+        if (wr_copy_request_path(
+                (const char *)(uintptr_t)wr_uc_arg(uc, 1), &request) < 0) {
+            wr_uc_set_ret(uc, -ENAMETOOLONG);
+            return;
         }
-        request.path_len = len;
+    } else if (nr == SYS_mkdirat) {
+        request.type = WR_REQ_MKDIRAT;
+        request.dirfd = (int32_t)wr_uc_arg(uc, 0);
+        request.mode = (uint32_t)wr_uc_arg(uc, 2);
+        if (wr_copy_request_path(
+                (const char *)(uintptr_t)wr_uc_arg(uc, 1), &request) < 0) {
+            wr_uc_set_ret(uc, -ENAMETOOLONG);
+            return;
+        }
+    } else if (nr == SYS_mknodat) {
+        request.type = WR_REQ_MKNODAT;
+        request.dirfd = (int32_t)wr_uc_arg(uc, 0);
+        request.mode = (uint32_t)wr_uc_arg(uc, 2);
+        request.flags = (uint32_t)wr_uc_arg(uc, 3);
+        if (wr_copy_request_path(
+                (const char *)(uintptr_t)wr_uc_arg(uc, 1), &request) < 0) {
+            wr_uc_set_ret(uc, -ENAMETOOLONG);
+            return;
+        }
+    } else if (nr == SYS_setgroups) {
+        wr_uc_set_ret(uc, 0);
+        return;
     } else if (nr == SYS_execve) {
         const char *path = (const char *)(uintptr_t)wr_uc_arg(uc, 0);
         char *const *argv = (char *const *)(uintptr_t)wr_uc_arg(uc, 1);
@@ -157,9 +286,88 @@ static void wr_sigsys_handler(int sig, siginfo_t *info, void *context) {
                 ++argc;
             }
         }
+        g_guest_sigsys_action_valid = 0;
+        wr_set_guest_exe(path);
+        wr_clear_fd_paths();
         if (wr_load_and_run(path, argc, (char **)argv, (char **)envp, &g_aux) != 0) {
             wr_uc_set_ret(uc, -ENOEXEC);
         }
+        return;
+    } else if (nr == SYS_readlinkat) {
+        int dirfd = (int)wr_uc_arg(uc, 0);
+        const char *path = (const char *)(uintptr_t)wr_uc_arg(uc, 1);
+        char *buf = (char *)(uintptr_t)wr_uc_arg(uc, 2);
+        size_t bufsiz = (size_t)wr_uc_arg(uc, 3);
+        if (path == NULL || buf == NULL) {
+            wr_uc_set_ret(uc, -EFAULT);
+            return;
+        }
+
+        int tracked_fd = -1;
+        if (wr_parse_proc_fd(path, &tracked_fd) && tracked_fd >= 0 &&
+            tracked_fd < WR_MAX_TRACKED_FDS && g_fd_path_valid[tracked_fd]) {
+            const char *source = g_fd_paths[tracked_fd];
+            size_t len = wr_strlen_bounded(source, WR_PATH_MAX);
+            if (len > bufsiz) len = bufsiz;
+            __builtin_memcpy(buf, source, len);
+            wr_uc_set_ret(uc, (long)len);
+            return;
+        }
+        if (wr_strcmp(path, "/proc/self/exe") == 0 ||
+            wr_strcmp(path, "/proc/1/exe") == 0) {
+            size_t len = wr_strlen_bounded(g_guest_exe, WR_PATH_MAX);
+            if (len > bufsiz) len = bufsiz;
+            __builtin_memcpy(buf, g_guest_exe, len);
+            wr_uc_set_ret(uc, (long)len);
+            return;
+        }
+
+        request.type = WR_REQ_READLINKAT;
+        request.dirfd = dirfd;
+        size_t path_len = wr_strlen_bounded(path, WR_PATH_MAX - 1);
+        if (path_len >= WR_PATH_MAX) {
+            wr_uc_set_ret(uc, -ENAMETOOLONG);
+            return;
+        }
+        __builtin_memcpy(request.path, path, path_len);
+        request.path[path_len] = '\0';
+        request.path_len = (uint32_t)path_len;
+        struct wr_response response = wr_roundtrip(g_shm, &request);
+        if (response.ret < 0) {
+            wr_uc_set_ret(uc, (long)response.ret);
+            return;
+        }
+        size_t out_len = (size_t)response.ret;
+        if (out_len > bufsiz) out_len = bufsiz;
+        if (out_len > WR_PATH_MAX) out_len = WR_PATH_MAX;
+        __builtin_memcpy(buf, response.data, out_len);
+        wr_uc_set_ret(uc, (long)out_len);
+        return;
+    } else if (nr == SYS_rt_sigaction) {
+        int signum = (int)wr_uc_arg(uc, 0);
+        const struct wr_kernel_sigaction *act =
+            (const struct wr_kernel_sigaction *)(uintptr_t)wr_uc_arg(uc, 1);
+        struct wr_kernel_sigaction *oldact =
+            (struct wr_kernel_sigaction *)(uintptr_t)wr_uc_arg(uc, 2);
+        if (signum != SIGSYS) {
+            wr_uc_set_ret(uc, -ENOSYS);
+            return;
+        }
+        if (act != NULL) {
+            __builtin_memcpy(&g_guest_sigsys_action, act,
+                             sizeof(g_guest_sigsys_action));
+            g_guest_sigsys_action_valid = 1;
+        }
+        if (oldact != NULL) {
+            if (g_guest_sigsys_action_valid) {
+                __builtin_memcpy(oldact, &g_guest_sigsys_action,
+                                 sizeof(g_guest_sigsys_action));
+            } else {
+                __builtin_memset(oldact, 0, sizeof(*oldact));
+                oldact->handler = (unsigned long)SIG_DFL;
+            }
+        }
+        wr_uc_set_ret(uc, 0);
         return;
     } else {
         wr_uc_set_ret(uc, -ENOSYS);
@@ -172,6 +380,9 @@ static void wr_sigsys_handler(int sig, siginfo_t *info, void *context) {
         result = wr_recv_fd_raw(g_sock);
     } else {
         result = (long)response.ret;
+    }
+    if (request.type == WR_REQ_OPENAT && result >= 0) {
+        wr_track_fd((int)result, request.path);
     }
     wr_uc_set_ret(uc, result);
 }
@@ -293,6 +504,12 @@ static void wr_install_filter(void) {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpid, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getppid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mount, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_umount2, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getuid, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_geteuid, 0, 1),
@@ -303,7 +520,20 @@ static void wr_install_filter(void) {
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mkdirat, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mknodat, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_setgroups, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execve, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_readlinkat, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_rt_sigaction, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                 offsetof(struct seccomp_data, args[0])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIGSYS, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
@@ -339,6 +569,11 @@ int wr_stub_main(int argc, char **argv) {
     g_shm = shm;
     g_sock = sock_fd;
     g_envp = environ;
+    g_guest_exe[0] = '\0';
+    if (argc >= 5) {
+        wr_set_guest_exe(argv[4]);
+    }
+    wr_clear_fd_paths();
     wr_capture_aux();
 
     wr_install_sigsys_handler();

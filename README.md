@@ -19,6 +19,15 @@ The host prototype now covers the seccomp fast path and a guest ELF loader:
 - `execve` reloads a new guest image in the same stub process;
 - the loader builds the guest stack, `argv`, `envp`, and auxv.
 - `getuid`/`geteuid`/`getgid`/`getegid` report fake root (0).
+- the supervisor has a bind table (`/proc`, `/sys`, and the standard
+  `/dev` nodes by default), resolves absolute symlinks inside the rootfs, and
+  tracks `/proc/self/fd` and `/proc/self/exe` for `readlinkat`;
+- guest PID 1, `getppid` 0, `mount`/`umount2`, `mkdirat`, and `mknodat` are
+  handled by the supervisor.
+
+With a local Android 16 rootfs, `/system/bin/init` now reaches its second
+stage; it stops at the property area because `/plat_property_contexts` is not
+provided yet.
 
 The prototype currently uses `memfd_create`, glibc, and `/proc/self/exe`. The
 Android/bionic port will need its own shared-memory and launch path.
@@ -72,12 +81,14 @@ make test
 ```
 
 The tests create a tiny rootfs, run the supervisor, and check that the stub
-sees guest PID 4242, reads a file through the supervisor's `openat`/FD passing
-path, and can run static and dynamic guest binaries and `execve` between them.
+sees guest PID 1, reads files through the supervisor's `openat`/FD passing
+path, resolves an absolute symlink, reaches `/proc/cmdline` through a bind,
+and can run static and dynamic guest binaries and `execve` between them.
 
 Implemented:
 
-- `SECCOMP_RET_TRAP` filter for `getpid`, `openat`, and `execve`;
+- `SECCOMP_RET_TRAP` filter for the selected syscalls (`getpid`, `openat`,
+  `execve`, `readlinkat`, `mkdirat`, `mknodat`, `mount`, ...);
 - in-stub `SIGSYS` handler with saved register access;
 - shared-memory request/response page;
 - futex wait/wake handoff with a bounded spin;
@@ -86,9 +97,13 @@ Implemented:
 - guest stack, `argv`, `envp`, and auxv construction;
 - in-process `execve` reload with the same seccomp filter and stub state.
 - fake-root ID syscalls (`getuid`, `geteuid`, `getgid`, `getegid`).
+- `SIGSYS` handler shadowing (`rt_sigaction` for `SIGSYS`), so guest libc can
+  install its own crash handler without replacing the runtime handler;
+- bind table, absolute symlink resolution, `/proc/self/fd`/`exe` path tracking,
+  guest PID 1, `mount`/`umount2`, `mkdirat`, and `mknodat`.
 
-Not yet implemented: stat ownership translation, PID 1 emulation,
-mount/proc/sys, owner table, capabilities/cgroup, binder, Android build.
+Not yet implemented: stat ownership translation, full `/proc`/`/sys` synthesis,
+property area, owner table, capabilities/cgroup, binder, Android build.
 
 ## Roadmap
 
@@ -96,8 +111,8 @@ mount/proc/sys, owner table, capabilities/cgroup, binder, Android build.
    syscalls; host test.
 2. **Guest process lifecycle (loader/execve done)**: ELF loader, `execve`,
    rootfs path translation, fake-root IDs; stat ownership remains.
-3. **Filesystem semantics**: bind/mount table, `/proc`, `/sys`, ownership,
-   readback and stat translation.
+3. **Filesystem semantics (partly done)**: bind table, basic mount, absolute
+   symlinks; `/proc`/`/sys` synthesis, ownership, and stat translation remain.
 4. **Android specifics**: capabilities, cgroup, SELinux-permissive emulation,
    abstract sockets, binder shim.
 5. **Wayondroid integration** and a boot test of the LineageOS 20 guest.

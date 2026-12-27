@@ -16,7 +16,7 @@ output=$("$PWD/build/wayondroid-runtime" "$tmpdir" 2>"$tmpdir/stderr") || {
 
 printf '%s\n' "$output"
 
-printf '%s\n' "$output" | grep -qx 'fake_pid=4242'
+printf '%s\n' "$output" | grep -qx 'fake_pid=1'
 printf '%s\n' "$output" | grep -qx 'read=hello from guest rootfs'
 
 echo "fastpath test: PASS"

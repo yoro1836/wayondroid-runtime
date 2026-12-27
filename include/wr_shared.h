@@ -4,11 +4,15 @@
 #include <stdint.h>
 
 #define WR_PATH_MAX 256
+#define WR_FAKE_GUEST_PID 1
 
 enum wr_request_type {
     WR_REQ_GETPID = 1,
     WR_REQ_OPENAT = 2,
     WR_REQ_SHUTDOWN = 3,
+    WR_REQ_READLINKAT = 4,
+    WR_REQ_MKDIRAT = 5,
+    WR_REQ_MKNODAT = 6,
 };
 
 enum wr_response_flags {
@@ -28,6 +32,7 @@ struct wr_response {
     int64_t ret;
     uint32_t flags;
     uint32_t reserved;
+    char data[WR_PATH_MAX];
 };
 
 /*
