@@ -1158,20 +1158,43 @@ static struct wr_tramp_page *wr_alloc_tramp_page(uintptr_t start,
     return NULL;
 }
 
-static int wr_svc_should_skip(uintptr_t site, uintptr_t start) {
+/*
+ * Only patch syscalls that need in-process emulation, or that are frequent
+ * enough that a seccomp SIGSYS would cost more than the trampoline. All
+ * other syscalls run natively; emulated ones not listed here are handled by
+ * the seccomp trap path.
+ */
+static const uint16_t wr_patch_syscalls[] = {
+    SYS_openat,       SYS_close,          SYS_fstat,
+    SYS_newfstatat,   SYS_faccessat,      SYS_readlinkat,
+    SYS_getdents64,   SYS_execve,         SYS_mmap,
+    SYS_mprotect,     SYS_madvise,        SYS_ioctl,
+    SYS_getsockopt,   SYS_sendto,         SYS_connect,
+    SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_inotify_add_watch,
+    SYS_getpid,       SYS_getppid,        SYS_getuid,
+    SYS_geteuid,      SYS_getgid,         SYS_getegid,
+    SYS_bpf,
+};
+
+static int wr_svc_should_patch(uintptr_t site, uintptr_t start) {
     if (site < start + 4) {
-        return 1;
+        return 0;
     }
     uint32_t prev = *(const uint32_t *)(site - 4);
     uint32_t mask = 0xFFE0001Fu;
     uint32_t mov_x = 0xD2800008u;
     uint32_t mov_w = 0x52800008u;
     if ((prev & mask) != mov_x && (prev & mask) != mov_w) {
-        return 1;
+        return 0;
     }
     uint32_t imm = (prev >> 5) & 0xFFFFu;
-    return imm == 93 || imm == 94 || imm == 139 || imm == 215 ||
-           imm == 216 || imm == 220 || imm == 435;
+    for (size_t i = 0;
+         i < sizeof(wr_patch_syscalls) / sizeof(wr_patch_syscalls[0]); ++i) {
+        if (imm == wr_patch_syscalls[i]) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 void wr_patch_executable_range(uintptr_t start, uintptr_t end, int prot) {
@@ -1190,7 +1213,7 @@ void wr_patch_executable_range(uintptr_t start, uintptr_t end, int prot) {
         if (*(const uint32_t *)site != 0xD4000001u) {
             continue;
         }
-        if (wr_svc_should_skip(site, start)) {
+        if (!wr_svc_should_patch(site, start)) {
             continue;
         }
         struct wr_tramp_page *page = wr_find_tramp_page(site);
