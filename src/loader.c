@@ -18,6 +18,8 @@
 #endif
 
 const char *wr_loader_error = "unknown loader error";
+long wr_loader_errno;
+uintptr_t wr_loader_addr;
 
 struct wr_loaded_image {
     uintptr_t load_bias;
@@ -119,6 +121,8 @@ static int wr_map_segment(int fd, const Elf64_Phdr *phdr, uintptr_t load_bias,
                                    PROT_READ | PROT_WRITE, fixed_flags, fd,
                                    phdr->p_offset - delta);
         if ((long)mapped < 0) {
+            wr_loader_errno = -(long)mapped;
+            wr_loader_addr = load_bias + seg_start;
             wr_set_error("mmap PT_LOAD failed");
             return -1;
         }
@@ -138,6 +142,8 @@ static int wr_map_segment(int fd, const Elf64_Phdr *phdr, uintptr_t load_bias,
                                     PROT_READ | PROT_WRITE,
                                     fixed_flags | MAP_ANONYMOUS, -1, 0);
             if ((long)bss < 0) {
+                wr_loader_errno = -(long)bss;
+                wr_loader_addr = bss_start;
                 wr_set_error("mmap PT_LOAD BSS failed");
                 return -1;
             }
@@ -148,13 +154,19 @@ static int wr_map_segment(int fd, const Elf64_Phdr *phdr, uintptr_t load_bias,
                                    PROT_READ | PROT_WRITE,
                                    fixed_flags | MAP_ANONYMOUS, -1, 0);
         if ((long)mapped < 0) {
+            wr_loader_errno = -(long)mapped;
+            wr_loader_addr = load_bias + seg_start;
             wr_set_error("mmap PT_LOAD BSS failed");
             return -1;
         }
     }
 
-    if (wr_syscall3(SYS_mprotect, (long)(load_bias + seg_start),
-                    (long)(seg_end - seg_start), prot) != 0) {
+    long mprotect_result = wr_syscall3(SYS_mprotect,
+                                       (long)(load_bias + seg_start),
+                                       (long)(seg_end - seg_start), prot);
+    if (mprotect_result != 0) {
+        wr_loader_errno = -mprotect_result;
+        wr_loader_addr = load_bias + seg_start;
         wr_set_error("mprotect PT_LOAD failed");
         return -1;
     }
@@ -257,6 +269,23 @@ static int wr_load_elf_image(int fd, uintptr_t page_size,
         }
     }
 
+    for (int i = 0; i < ehdr.e_phnum; ++i) {
+        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0 ||
+            (phdrs[i].p_flags & PF_X) == 0) {
+            continue;
+        }
+        uintptr_t seg_start = wr_align_down((uintptr_t)phdrs[i].p_vaddr,
+                                            page_size);
+        uintptr_t seg_end = wr_align_up(
+            (uintptr_t)phdrs[i].p_vaddr + phdrs[i].p_memsz, page_size);
+        int prot = PROT_READ | PROT_EXEC;
+        if (phdrs[i].p_flags & PF_W) {
+            prot |= PROT_WRITE;
+        }
+        wr_patch_executable_range(load_bias + seg_start,
+                                  load_bias + seg_end, prot);
+    }
+
     uintptr_t phdr_addr = 0;
     for (int i = 0; i < ehdr.e_phnum; ++i) {
         if (phdrs[i].p_type != PT_LOAD) {
@@ -327,7 +356,7 @@ static void wr_jump_to_entry(uintptr_t entry, uintptr_t stack_pointer) {
 }
 
 int wr_load_and_run(const char *guest_path, int argc, char **argv, char **envp,
-                    const struct wr_aux_info *aux) {
+                    const struct wr_aux_info *aux, uintptr_t stack_top) {
     char *fallback_argv[2];
     if (argc <= 0 || argv == NULL) {
         fallback_argv[0] = (char *)guest_path;
@@ -375,14 +404,16 @@ int wr_load_and_run(const char *guest_path, int argc, char **argv, char **envp,
         at_entry = main_image.entry;
     }
 
-    size_t stack_size = 1u << 20;
-    void *stack = wr_mmap_raw(NULL, stack_size, PROT_READ | PROT_WRITE,
-                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if ((long)stack < 0) {
-        wr_set_error("mmap guest stack failed");
-        return -1;
+    uintptr_t host_sp = stack_top;
+    if (host_sp == 0) {
+#if defined(__aarch64__)
+        __asm__ volatile("mov %0, sp" : "=r"(host_sp));
+#else
+        __asm__ volatile("mov %0, rsp" : "=r"(host_sp));
+#endif
     }
-    uintptr_t top = (uintptr_t)stack + stack_size;
+    uintptr_t stack = host_sp - (4u << 20);
+    uintptr_t top = host_sp - 4096;
 
     const char *argv_ptrs[64];
     int argv_count = argc;
@@ -394,10 +425,10 @@ int wr_load_and_run(const char *guest_path, int argc, char **argv, char **envp,
         argv_ptrs[i] = (const char *)top;
     }
 
-    const char *env_ptrs[64];
+    const char *env_ptrs[1024];
     int env_count = 0;
     if (envp != NULL) {
-        while (env_count < 63 && envp[env_count] != NULL) {
+        while (env_count < 1023 && envp[env_count] != NULL) {
             size_t len = wr_strlen(envp[env_count]);
             top -= len + 1;
             wr_memcpy((void *)top, envp[env_count], len + 1);

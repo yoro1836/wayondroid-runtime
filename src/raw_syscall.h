@@ -93,8 +93,8 @@ static inline long wr_futex_wake(uint32_t *addr) {
 
 /* Receive one file descriptor sent by the supervisor.  Called from the
  * SIGSYS handler, so it uses only raw syscalls and stack storage. */
-static inline int wr_recv_fd_raw(int sock) {
-    char byte = 0;
+static inline int wr_recv_fd_raw(int sock, uint32_t expected_seq) {
+    uint32_t seq = 0;
     struct iovec iov;
     union {
         char buf[CMSG_SPACE(sizeof(int))];
@@ -102,8 +102,8 @@ static inline int wr_recv_fd_raw(int sock) {
     } ctrl;
     struct msghdr msg;
 
-    iov.iov_base = &byte;
-    iov.iov_len = 1;
+    iov.iov_base = &seq;
+    iov.iov_len = sizeof(seq);
     __builtin_memset(&ctrl, 0, sizeof(ctrl));
     __builtin_memset(&msg, 0, sizeof(msg));
     msg.msg_iov = &iov;
@@ -111,23 +111,32 @@ static inline int wr_recv_fd_raw(int sock) {
     msg.msg_control = ctrl.buf;
     msg.msg_controllen = sizeof(ctrl.buf);
 
-    long res;
-    do {
-        res = wr_syscall3(SYS_recvmsg, sock, (long)&msg, 0);
-    } while (res == -EINTR);
-    if (res < 0) {
-        return (int)res;
-    }
+    for (;;) {
+        long res;
+        do {
+            res = wr_syscall3(SYS_recvmsg, sock, (long)&msg, 0);
+        } while (res == -EINTR);
+        if (res < 0) {
+            return (int)res;
+        }
 
-    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-    if (cmsg == 0 || cmsg->cmsg_level != SOL_SOCKET ||
-        cmsg->cmsg_type != SCM_RIGHTS ||
-        cmsg->cmsg_len < CMSG_LEN(sizeof(int))) {
-        return -1;
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        if (cmsg == 0 || cmsg->cmsg_level != SOL_SOCKET ||
+            cmsg->cmsg_type != SCM_RIGHTS ||
+            cmsg->cmsg_len < CMSG_LEN(sizeof(int))) {
+            return -1;
+        }
+        int fd = -1;
+        __builtin_memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
+        if (seq == expected_seq) {
+            return fd;
+        }
+        /* A process that died before reading its FD can leave a stale
+         * message in the shared socket.  Discard it and keep looking. */
+        wr_syscall1(SYS_close, fd);
+        msg.msg_controllen = sizeof(ctrl.buf);
+        __builtin_memset(&ctrl, 0, sizeof(ctrl));
     }
-    int fd = -1;
-    __builtin_memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
-    return fd;
 }
 
 static inline int wr_send_fd_raw(int sock, int fd) {
@@ -235,7 +244,7 @@ static inline struct wr_response wr_roundtrip_fd(struct wr_shared *shm,
     if (out_fd != NULL) {
         *out_fd = -1;
         if (response.flags & WR_RESP_HAS_FD) {
-            *out_fd = wr_recv_fd_raw(sock);
+            *out_fd = wr_recv_fd_raw(sock, next);
         }
     }
     wr_lock_release(shm);

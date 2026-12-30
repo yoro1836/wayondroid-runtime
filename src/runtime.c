@@ -1,6 +1,7 @@
 #include "runtime.h"
 
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stddef.h>
@@ -10,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -20,7 +23,7 @@
 #include "raw_syscall.h"
 #include "wr_shared.h"
 
-#define WR_MAX_BINDS 32
+#define WR_MAX_BINDS 256
 
 struct wr_bind {
     char host[PATH_MAX];
@@ -30,13 +33,70 @@ struct wr_bind {
 
 struct wr_runtime {
     char rootfs[PATH_MAX];
+    char binder_dir[PATH_MAX];
     struct wr_bind binds[WR_MAX_BINDS];
     int bind_count;
     pid_t stub_pid;
 };
 
-static int send_fd(int sock, int fd) {
-    char byte = 'F';
+static volatile pid_t g_stub_pgid = -1;
+static volatile pid_t g_binderd_pid = -1;
+static char g_runtime_marker[64];
+
+static void wr_kill_marked(const char *marker, int prefix) {
+    DIR *dir = opendir("/proc");
+    if (dir == NULL) {
+        return;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        char *end = NULL;
+        long pid = strtol(entry->d_name, &end, 10);
+        if (end == entry->d_name || *end != '\0' || pid <= 1 || pid == getpid()) {
+            continue;
+        }
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%ld/environ", pid);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            continue;
+        }
+        char buffer[32768];
+        ssize_t length = read(fd, buffer, sizeof(buffer) - 1);
+        close(fd);
+        if (length <= 0) {
+            continue;
+        }
+        buffer[length] = '\0';
+        for (ssize_t offset = 0; offset < length;) {
+            const char *value = buffer + offset;
+            int matches = prefix
+                              ? strncmp(value, marker, strlen(marker)) == 0
+                              : strcmp(value, marker) == 0;
+            if (matches) {
+                kill((pid_t)pid, SIGKILL);
+                break;
+            }
+            offset += (ssize_t)strlen(value) + 1;
+        }
+    }
+    closedir(dir);
+}
+
+static void wr_terminate_handler(int sig) {
+    if (g_stub_pgid > 0) {
+        kill(-g_stub_pgid, SIGKILL);
+    }
+    if (g_runtime_marker[0] != '\0') {
+        wr_kill_marked(g_runtime_marker, 0);
+    }
+    if (g_binderd_pid > 0) {
+        kill(g_binderd_pid, SIGKILL);
+    }
+    _exit(128 + sig);
+}
+
+static int send_fd(int sock, int fd, uint32_t seq) {
     struct iovec iov;
     union {
         char buf[CMSG_SPACE(sizeof(int))];
@@ -46,8 +106,8 @@ static int send_fd(int sock, int fd) {
 
     memset(&ctrl, 0, sizeof(ctrl));
     memset(&msg, 0, sizeof(msg));
-    iov.iov_base = &byte;
-    iov.iov_len = 1;
+    iov.iov_base = &seq;
+    iov.iov_len = sizeof(seq);
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
     msg.msg_control = ctrl.buf;
@@ -63,7 +123,7 @@ static int send_fd(int sock, int fd) {
     do {
         sent = sendmsg(sock, &msg, 0);
     } while (sent < 0 && errno == EINTR);
-    return sent == 1 ? 0 : -1;
+    return sent == (ssize_t)sizeof(seq) ? 0 : -1;
 }
 
 static int recv_fd(int sock) {
@@ -324,6 +384,16 @@ static int resolve_guest_path(const struct wr_runtime *runtime, const char *inpu
     if (res < 0) {
         return res;
     }
+    if ((strncmp(rewritten, "/proc", 5) == 0 &&
+         (rewritten[5] == '\0' || rewritten[5] == '/')) ||
+        (strncmp(rewritten, "/sys", 4) == 0 &&
+         (rewritten[4] == '\0' || rewritten[4] == '/'))) {
+        if (strlen(rewritten) >= output_size) {
+            return -ENAMETOOLONG;
+        }
+        strcpy(output, rewritten);
+        return 0;
+    }
 
     char current[PATH_MAX];
     strcpy(current, "/");
@@ -378,10 +448,6 @@ static int resolve_guest_path(const struct wr_runtime *runtime, const char *inpu
             return res;
         }
         strcpy(current, rewritten_current);
-
-        if (find_bind(runtime, current) != NULL) {
-            return combine_guest_path(current, rest, output, output_size);
-        }
 
         char host[PATH_MAX];
         res = map_guest_to_host(runtime, current, host, sizeof(host));
@@ -453,8 +519,9 @@ static int translate_path(const struct wr_runtime *runtime, const char *guest_pa
     return map_guest_to_host(runtime, resolved, host_path, host_size);
 }
 
-static struct wr_response handle_request(const struct wr_runtime *runtime, int sock,
-                                         const struct wr_request *request) {
+static struct wr_response handle_request(struct wr_runtime *runtime, int sock,
+                                         const struct wr_request *request,
+                                         uint32_t seq) {
     struct wr_response response;
     memset(&response, 0, sizeof(response));
 
@@ -471,12 +538,16 @@ static struct wr_response handle_request(const struct wr_runtime *runtime, int s
             response.ret = res;
             break;
         }
-        int fd = open(host_path, (int)request->flags, request->mode);
+        int flags = (int)request->flags;
+        if (strcmp(request->path, "/dev/kmsg") == 0) {
+            flags |= O_APPEND;
+        }
+        int fd = open(host_path, flags, request->mode);
         if (fd < 0) {
             response.ret = -errno;
             break;
         }
-        if (send_fd(sock, fd) != 0) {
+        if (send_fd(sock, fd, seq) != 0) {
             response.ret = -errno;
         } else {
             response.ret = 0;
@@ -499,6 +570,10 @@ static struct wr_response handle_request(const struct wr_runtime *runtime, int s
             break;
         }
         ssize_t len = readlink(host_path, response.data, sizeof(response.data) - 1);
+        if (strncmp(request->path, "/proc/", 6) == 0) {
+            fprintf(stderr, "readlink %s -> %s = %zd (%s)\n", request->path,
+                    host_path, len, len < 0 ? strerror(errno) : "ok");
+        }
         if (len < 0) {
             response.ret = -errno;
             break;
@@ -527,6 +602,14 @@ static struct wr_response handle_request(const struct wr_runtime *runtime, int s
             }
         } else {
             response.ret = 0;
+        }
+        if (response.ret == 0) {
+            (void)chmod(host_path, (mode_t)request->mode);
+        }
+        if (strncmp(request->path, "/data", 5) == 0) {
+            fprintf(stderr, "mkdirat %s -> %s = %d (%s)\n", request->path,
+                    host_path, response.ret,
+                    response.ret < 0 ? strerror(-response.ret) : "ok");
         }
         break;
     }
@@ -647,8 +730,6 @@ static struct wr_response handle_request(const struct wr_runtime *runtime, int s
             response.ret = -errno;
             break;
         }
-        st.st_uid = 0;
-        st.st_gid = 0;
         memcpy(response.data, &st, sizeof(st));
         response.ret = 0;
         break;
@@ -671,6 +752,136 @@ static struct wr_response handle_request(const struct wr_runtime *runtime, int s
         break;
     }
 
+    case WR_REQ_LOG:
+        fprintf(stderr, "guest: %s\n", request->path);
+        response.ret = 0;
+        break;
+
+    case WR_REQ_MOUNT: {
+        char target[PATH_MAX];
+        int res = normalize_guest_path(request->path, target, sizeof(target));
+        if (res == 0 && strncmp(target, "/apex/", 6) == 0) {
+            int handled = 0;
+            if (request->source[0] != '\0' &&
+                (request->flags & MS_BIND) != 0) {
+                char source_host[PATH_MAX];
+                if (translate_path(runtime, request->source, source_host,
+                                   sizeof(source_host)) == 0) {
+                    struct stat st;
+                    if (stat(source_host, &st) == 0) {
+                        (void)add_bind(runtime, source_host, target);
+                        handled = 1;
+                    }
+                }
+            }
+            if (handled) {
+                if (strcmp(target, "/apex/com.android.i18n") == 0) {
+                    fprintf(stderr, "mount bind i18n from %s\n", request->source);
+                }
+                if (strcmp(target, "/apex/com.android.os.statsd") == 0) {
+                    fprintf(stderr, "mount bind statsd from %s\n", request->source);
+                }
+                response.ret = 0;
+                break;
+            }
+            char host_path[PATH_MAX];
+            int written = snprintf(host_path, sizeof(host_path), "%s/apex_payload/%s",
+                                   runtime->rootfs, target + 6);
+            struct stat st;
+            if (written > 0 && (size_t)written < sizeof(host_path) &&
+                stat(host_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+                (void)add_bind(runtime, host_path, target);
+            }
+        }
+        response.ret = 0;
+        break;
+    }
+
+    case WR_REQ_RENAMEAT: {
+        char old_host[PATH_MAX];
+        char new_host[PATH_MAX];
+        int res = translate_path(runtime, request->source, old_host,
+                                 sizeof(old_host));
+        if (res < 0) {
+            response.ret = res;
+            break;
+        }
+        res = translate_path(runtime, request->path, new_host, sizeof(new_host));
+        if (res < 0) {
+            response.ret = res;
+            break;
+        }
+        int result;
+        if (request->flags != 0) {
+            result = renameat2(AT_FDCWD, old_host, AT_FDCWD, new_host,
+                               (unsigned int)request->flags);
+        } else {
+            result = rename(old_host, new_host);
+        }
+        response.ret = result == 0 ? 0 : -errno;
+        break;
+    }
+
+    case WR_REQ_UNLINKAT: {
+        char host_path[PATH_MAX];
+        int res = translate_path(runtime, request->path, host_path,
+                                 sizeof(host_path));
+        if (res < 0) {
+            response.ret = res;
+            break;
+        }
+        if (unlinkat(AT_FDCWD, host_path, (int)request->flags) != 0) {
+            response.ret = -errno;
+        } else {
+            response.ret = 0;
+        }
+        break;
+    }
+
+    case WR_REQ_GETSOCKNAME:
+    case WR_REQ_GETPEERNAME: {
+        int fd = recv_fd(sock);
+        if (fd < 0) {
+            response.ret = -EIO;
+            break;
+        }
+        struct sockaddr_storage addr;
+        socklen_t len = sizeof(addr);
+        int result = request->type == WR_REQ_GETSOCKNAME
+                         ? getsockname(fd, (struct sockaddr *)&addr, &len)
+                         : getpeername(fd, (struct sockaddr *)&addr, &len);
+        close(fd);
+        if (result < 0) {
+            response.ret = -errno;
+            break;
+        }
+        if (len > sizeof(response.data)) {
+            len = sizeof(response.data);
+        }
+        memcpy(response.data, &addr, len);
+        response.ret = (int64_t)len;
+        break;
+    }
+    case WR_REQ_GETDENTS64: {
+        int fd = recv_fd(sock);
+        if (fd < 0) {
+            response.ret = -EIO;
+            break;
+        }
+        size_t count = request->mode;
+        if (count > sizeof(response.data)) {
+            count = sizeof(response.data);
+        }
+        ssize_t n = getdents64(fd, response.data, count);
+        close(fd);
+        if (n < 0) {
+            response.ret = -errno;
+        } else {
+            response.ret = (int64_t)n;
+        }
+        break;
+    }
+
     default:
         response.ret = -ENOSYS;
         break;
@@ -679,6 +890,14 @@ static struct wr_response handle_request(const struct wr_runtime *runtime, int s
 }
 
 int wr_runtime_main(int argc, char **argv) {
+    signal(SIGTERM, wr_terminate_handler);
+    signal(SIGINT, wr_terminate_handler);
+    signal(SIGPIPE, SIG_IGN);
+    snprintf(g_runtime_marker, sizeof(g_runtime_marker),
+             "WR_RUNTIME_TAG=wayondroid-%d", (int)getpid());
+    if (getenv("WR_NO_CLEAN") == NULL) {
+        wr_kill_marked("WR_RUNTIME_TAG=wayondroid-", 1);
+    }
     const char *bind_args[WR_MAX_BINDS];
     int bind_arg_count = 0;
     int argi = 1;
@@ -706,6 +925,67 @@ int wr_runtime_main(int argc, char **argv) {
         return 1;
     }
 
+    /* APEX activation expects loop devices.  The host may not expose any, so
+     * give the guest regular-file stand-ins under /dev and /dev/block. */
+    {
+        char dev[PATH_MAX];
+        snprintf(dev, sizeof(dev), "%s/dev", runtime.rootfs);
+        (void)mkdir(dev, 0755);
+        char dev_block[PATH_MAX];
+        snprintf(dev_block, sizeof(dev_block), "%s/dev/block", runtime.rootfs);
+        (void)mkdir(dev_block, 0755);
+        for (int i = 0; i < 8; ++i) {
+            char path[PATH_MAX];
+            snprintf(path, sizeof(path), "%s/dev/loop%d", runtime.rootfs, i);
+            int fd = open(path, O_CREAT | O_RDWR, 0600);
+            if (fd >= 0) close(fd);
+            snprintf(path, sizeof(path), "%s/dev/block/loop%d", runtime.rootfs, i);
+            fd = open(path, O_CREAT | O_RDWR, 0600);
+            if (fd >= 0) close(fd);
+        }
+        char control[PATH_MAX];
+        snprintf(control, sizeof(control), "%s/dev/loop-control", runtime.rootfs);
+        int fd = open(control, O_CREAT | O_RDWR, 0600);
+        if (fd >= 0) close(fd);
+    }
+
+    snprintf(runtime.binder_dir, sizeof(runtime.binder_dir), "%s/dev/binderfs.%d",
+             runtime.rootfs, (int)getpid());
+    (void)mkdir(runtime.binder_dir, 0755);
+    {
+        static const char *const names[] = {"binder", "hwbinder", "vndbinder"};
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+            char path[PATH_MAX];
+            snprintf(path, sizeof(path), "%s/%s", runtime.binder_dir, names[i]);
+            int fd = open(path, O_CREAT | O_RDWR, 0600);
+            if (fd >= 0) close(fd);
+        }
+    }
+    {
+        char kmsg_name[64];
+        char kmsg_host[PATH_MAX];
+        char kmsg_link[PATH_MAX];
+        snprintf(kmsg_name, sizeof(kmsg_name), "kmsg.%d", (int)getpid());
+        snprintf(kmsg_host, sizeof(kmsg_host), "%s/dev/%s", runtime.rootfs,
+                 kmsg_name);
+        int kmsg_fd = open(kmsg_host, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (kmsg_fd >= 0) close(kmsg_fd);
+        if (add_bind(&runtime, kmsg_host, "/dev/kmsg") < 0) {
+            fprintf(stderr, "bind /dev/kmsg failed\n");
+        }
+        snprintf(kmsg_link, sizeof(kmsg_link), "%s/dev/kmsg.current",
+                 runtime.rootfs);
+        unlink(kmsg_link);
+        (void)symlink(kmsg_name, kmsg_link);
+    }
+    {
+        int res = add_bind(&runtime, runtime.binder_dir, "/dev/binderfs");
+        if (res < 0) {
+            fprintf(stderr, "bind /dev/binderfs failed: %s\n", strerror(-res));
+            return 1;
+        }
+    }
+
     static const char *const default_binds[][2] = {
         {"/proc", "/proc"},
         {"/sys", "/sys"},
@@ -713,6 +993,7 @@ int wr_runtime_main(int argc, char **argv) {
         {"/dev/zero", "/dev/zero"},
         {"/dev/random", "/dev/random"},
         {"/dev/urandom", "/dev/urandom"},
+        {"/dev/urandom", "/dev/hw_random"},
         {"/dev/ptmx", "/dev/ptmx"},
         {"/dev/pts", "/dev/pts"},
     };
@@ -769,6 +1050,50 @@ int wr_runtime_main(int argc, char **argv) {
         return 1;
     }
     memset(shm, 0, sizeof(*shm));
+    strncpy(shm->binder_dir, runtime.binder_dir, sizeof(shm->binder_dir) - 1);
+    strncpy(shm->rootfs, runtime.rootfs, sizeof(shm->rootfs) - 1);
+
+    char binderd_path[PATH_MAX];
+    const char *binderd = getenv("WR_BINDERD");
+    if (binderd == NULL) {
+        ssize_t exe_len = readlink("/proc/self/exe", binderd_path,
+                                   sizeof(binderd_path) - 1);
+        if (exe_len > 0) {
+            binderd_path[exe_len] = '\0';
+            char *slash = strrchr(binderd_path, '/');
+            if (slash != NULL) {
+                strcpy(slash + 1, "binderd");
+                binderd = binderd_path;
+            }
+        }
+    }
+    if (binderd == NULL) {
+        binderd = "binderd";
+    }
+    char ready_path[PATH_MAX];
+    snprintf(ready_path, sizeof(ready_path), "%s/ready", runtime.binder_dir);
+    unlink(ready_path);
+    pid_t binderd_pid = fork();
+    if (binderd_pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getenv("WR_BINDERD_VERBOSE") != NULL) {
+            execl(binderd, "binderd", "-v", "--abstract", runtime.binder_dir,
+                  (char *)NULL);
+        } else {
+            execl(binderd, "binderd", "--abstract", runtime.binder_dir,
+                  (char *)NULL);
+        }
+        _exit(127);
+    }
+    if (binderd_pid > 0) {
+        g_binderd_pid = binderd_pid;
+        for (int i = 0; i < 200; ++i) {
+            if (access(ready_path, F_OK) == 0) {
+                break;
+            }
+            usleep(10000);
+        }
+    }
 
     int sockets[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
@@ -782,7 +1107,16 @@ int wr_runtime_main(int argc, char **argv) {
         return 1;
     }
     if (child == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        setpgid(0, 0);
+        setenv("WR_RUNTIME_TAG", g_runtime_marker + strlen("WR_RUNTIME_TAG="), 1);
         close(sockets[0]);
+        for (int fd = 3; fd < 1024; ++fd) {
+            if (fd == shm_fd || fd == sockets[1]) {
+                continue;
+            }
+            (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+        }
         char shm_arg[32];
         char sock_arg[32];
         snprintf(shm_arg, sizeof(shm_arg), "%d", shm_fd);
@@ -805,6 +1139,8 @@ int wr_runtime_main(int argc, char **argv) {
     }
 
     runtime.stub_pid = child;
+    g_stub_pgid = child;
+    setpgid(child, child);
     close(sockets[1]);
     close(shm_fd);
 
@@ -825,7 +1161,8 @@ int wr_runtime_main(int argc, char **argv) {
             continue;
         }
         struct wr_request request = shm->req;
-        struct wr_response response = handle_request(&runtime, sockets[0], &request);
+        struct wr_response response =
+            handle_request(&runtime, sockets[0], &request, seen);
         wr_publish_response(shm, seen, &response);
         if (request.type == WR_REQ_SHUTDOWN) {
             break;
@@ -839,7 +1176,15 @@ int wr_runtime_main(int argc, char **argv) {
         }
     }
     if (!WIFEXITED(status)) {
+        kill(-child, SIGKILL);
+        wr_kill_marked(g_runtime_marker, 0);
         return 1;
+    }
+    kill(-child, SIGKILL);
+    wr_kill_marked(g_runtime_marker, 0);
+    if (binderd_pid > 0) {
+        kill(binderd_pid, SIGTERM);
+        waitpid(binderd_pid, NULL, 0);
     }
     return WEXITSTATUS(status);
 }
