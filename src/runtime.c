@@ -15,6 +15,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -607,8 +608,8 @@ static struct wr_response handle_request(struct wr_runtime *runtime, int sock,
             (void)chmod(host_path, (mode_t)request->mode);
         }
         if (strncmp(request->path, "/data", 5) == 0) {
-            fprintf(stderr, "mkdirat %s -> %s = %d (%s)\n", request->path,
-                    host_path, response.ret,
+            fprintf(stderr, "mkdirat %s -> %s = %ld (%s)\n", request->path,
+                    host_path, (long)response.ret,
                     response.ret < 0 ? strerror(-response.ret) : "ok");
         }
         break;
@@ -813,8 +814,9 @@ static struct wr_response handle_request(struct wr_runtime *runtime, int sock,
         }
         int result;
         if (request->flags != 0) {
-            result = renameat2(AT_FDCWD, old_host, AT_FDCWD, new_host,
-                               (unsigned int)request->flags);
+            result = (int)syscall(SYS_renameat2, AT_FDCWD, old_host,
+                                  AT_FDCWD, new_host,
+                                  (unsigned int)request->flags);
         } else {
             result = rename(old_host, new_host);
         }
@@ -872,7 +874,7 @@ static struct wr_response handle_request(struct wr_runtime *runtime, int sock,
         if (count > sizeof(response.data)) {
             count = sizeof(response.data);
         }
-        ssize_t n = getdents64(fd, response.data, count);
+        ssize_t n = (ssize_t)syscall(SYS_getdents64, fd, response.data, count);
         close(fd);
         if (n < 0) {
             response.ret = -errno;
@@ -1034,7 +1036,7 @@ int wr_runtime_main(int argc, char **argv) {
 
     signal(SIGPIPE, SIG_IGN);
 
-    int shm_fd = memfd_create("wayondroid-runtime-shm", 0);
+    int shm_fd = (int)syscall(SYS_memfd_create, "wayondroid-runtime-shm", 0);
     if (shm_fd < 0) {
         perror("memfd_create");
         return 1;

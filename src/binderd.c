@@ -1,8 +1,8 @@
-/* binderd: the binder driver in userspace, for tawcroot guests.
+/* binderd: the binder driver in userspace, for Wayondroid guests.
  *
  * One process serves the binder, hwbinder and vndbinder contexts of one
  * instance. Guest processes reach it through the in-handler shim
- * (src/binder.c) over the protocol in include/binder_wire.h.
+ * (src/binder_shim.c) over the protocol in include/binder_wire.h.
  *
  * Semantics follow drivers/android/binder.c: node/ref reference counting
  * with BR_INCREFS/ACQUIRE/RELEASE/DECREFS, transaction stacks with
@@ -15,7 +15,9 @@
  * Usage: binderd [-v] [--abstract] [--secctx CTX] DIR
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>

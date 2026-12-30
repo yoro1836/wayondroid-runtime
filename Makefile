@@ -30,7 +30,7 @@ $(TARGET): $(OBJECTS) $(ASM_OBJECTS)
 	$(CC) $(LDFLAGS) -o $@ $(OBJECTS) $(ASM_OBJECTS)
 
 $(BINDERD): src/binderd.c include/binder_wire.h | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $<
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $<
 
 $(GUEST): tests/guest_hello.c | $(BUILD)
 	$(CC) $(CFLAGS) -static-pie -o $@ $<
